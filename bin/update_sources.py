@@ -8,13 +8,54 @@ import argparse
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from manifest_path import manifest_path
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+
+def changed_skills(root: Path, prefix: str, old: str, new: str) -> dict[str, str]:
+    """Map skill directories under prefix that differ between revisions to a status."""
+    diff = git(root, "diff", "-z", "--name-only", "--no-renames", old, new, "--", prefix)
+    names = set()
+    for line in filter(None, diff.stdout.split("\0")):
+        parts = PurePosixPath(line).relative_to(prefix).parts
+        if len(parts) > 1:
+            names.add(parts[0])
+    changes = {}
+    for name in sorted(names):
+        skill = (PurePosixPath(prefix) / name / "SKILL.md").as_posix()
+        before = git(root, "cat-file", "-e", f"{old}:{skill}").returncode == 0
+        after = git(root, "cat-file", "-e", f"{new}:{skill}").returncode == 0
+        if before or after:
+            changes[name] = (
+                "changed" if before and after else "new" if after else "removed"
+            )
+    return changes
+
+
+def report_affected(
+    root: Path, names: list[str], paths: dict, profiles: dict, old: str, new: str
+) -> None:
+    """Print each changed skill with the profiles that select it."""
+    for source in names:
+        if not paths[source].is_relative_to(root):
+            continue
+        prefix = paths[source].relative_to(root).as_posix()
+        for skill, status in changed_skills(root, prefix, old, new).items():
+            identifier = f"{source}/{skill}"
+            selected = [
+                profile
+                for profile, config in profiles.items()
+                if isinstance(config, dict)
+                and {identifier, f"{source}/*"} & set(config.get("include", []))
+                and identifier not in config.get("exclude", [])
+            ]
+            note = "" if status == "changed" else f" ({status})"
+            print(f"  {identifier}{note} -> {', '.join(selected) or 'no profiles'}")
 
 
 def update(
@@ -30,18 +71,23 @@ def update(
         or not isinstance(data.get("sources"), dict)
     ):
         raise ValueError("expected a version 1 manifest with a sources table")
+    profiles = data.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("profiles must be a table")
     repos = {}
+    paths = {}
     failed = False
     for name, value in data["sources"].items():
         if not isinstance(value, str) or not value:
             raise ValueError(f"source {name}: expected a local directory path")
         source = (manifest.parent / Path(value).expanduser()).resolve()
+        paths[name] = source
         result = git(source, "rev-parse", "--show-toplevel")
         if result.returncode:
             print(f"SKIP {name}: {result.stderr.strip()}", file=sys.stderr)
             failed = True
             continue
-        repos.setdefault(Path(result.stdout.strip()), []).append(name)
+        repos.setdefault(Path(result.stdout.strip()).resolve(), []).append(name)
     for root, names in repos.items():
         label = ", ".join(names)
         status = git(root, "status", "--porcelain", "--untracked-files=normal")
@@ -60,8 +106,11 @@ def update(
             print(f"{action} {label}: git -C {root} {cmd}")
             continue
         if apply:
+            before = git(root, "rev-parse", "HEAD").stdout.strip()
             result = git(root, "pull", "--ff-only")
             print(f"{'UPDATED' if result.returncode == 0 else 'FAILED'} {label}: {root}")
+            if result.returncode == 0 and before:
+                report_affected(root, names, paths, profiles, before, "HEAD")
             output = (result.stdout + result.stderr).strip()
             if output:
                 print(output)
@@ -94,6 +143,7 @@ def update(
             f"PENDING {label}: {root} ({behind} incoming {noun}; "
             "rerun with --apply to fast-forward)"
         )
+        report_affected(root, names, paths, profiles, "HEAD", "@{upstream}")
         summary = git(root, "log", "--oneline", "--stat", "HEAD..@{upstream}")
         if summary.stdout.strip():
             print(summary.stdout.strip())

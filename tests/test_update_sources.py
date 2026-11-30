@@ -128,6 +128,74 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("SKIP missing", output)
         self.assertIn("UPDATED one, two", output)
 
+    def commit_files(self, root, files, message):
+        for name, content in files.items():
+            path = root / name
+            if content is None:
+                self.git(root, "rm", "-q", name)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            self.git(root, "add", name)
+        self.git(
+            root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        )
+
+    def test_pending_and_applied_changes_name_affected_profiles(self):
+        skill = "---\nname: {0}\ndescription: Test\n---\nRun.\n"
+        self.commit_files(
+            self.author,
+            {
+                "skills/alpha/SKILL.md": skill.format("alpha"),
+                "skills/gamma/SKILL.md": skill.format("gamma"),
+                "skills/README.md": "index",
+            },
+            "skills",
+        )
+        self.git(self.author, "push", "-q")
+        self.git(self.checkout, "pull", "-q", "--ff-only")
+        self.manifest.write_text(
+            'format_version = 1\n[sources]\nteam = "checkout/skills"\n'
+            '[profiles.all]\ntarget = "a"\ninclude = ["team/*"]\n'
+            'exclude = ["team/gamma"]\n'
+            '[profiles.pick]\ntarget = "b"\ninclude = ["team/alpha"]\n'
+        )
+        self.commit_files(
+            self.author,
+            {
+                "skills/alpha/SKILL.md": skill.format("alpha") + "More.\n",
+                "skills/beta/SKILL.md": skill.format("beta"),
+                "skills/beta/run.sh": "echo hi\n",
+                "skills/gamma/SKILL.md": None,
+                "skills/README.md": "new index",
+                "skills/notes/todo.txt": "not a skill",
+                "tracked.txt": "outside the source",
+            },
+            "upstream skills",
+        )
+        self.git(self.author, "push", "-q")
+        expected = [
+            "  team/alpha -> all, pick",
+            "  team/beta (new) -> all",
+            "  team/gamma (removed) -> no profiles",
+        ]
+        for kwargs in ({}, {"apply": True}):
+            with self.subTest(**kwargs):
+                result, output = self.update(**kwargs)
+                self.assertEqual(result, 0)
+                lines = [line for line in output.splitlines() if " -> " in line]
+                self.assertEqual(lines, expected)
+                self.assertNotIn("notes", "\n".join(lines))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,8 @@ Keep your manifest in your configuration repository, for example `~/git/dotfiles
 
 ```toml
 format_version = 1
+# Optional: sources you write yourself, skipped by --audit.
+trusted = ["personal"]
 
 [sources]
 personal = "../skills"
@@ -71,6 +73,8 @@ See [SPEC.md](SPEC.md) for the complete format.
 | `bin/update_sources.py` | Fetch clean source checkouts and summarize incoming commits without changing live files. Use `--diff` to inspect diffs, `--apply` to fast-forward with `git pull --ff-only`, or `--dry-run` to preview without network requests. |
 
 By default, `bin/update_sources.py` only fetches and reports incoming commits (`PENDING`) so live symlinked skills do not change before you inspect upstream commits.
+For each changed skill, it lists the profiles that select it and marks skills that are `(new)` or `(removed)` upstream, such as `personal/review -> claude, pi`; `--apply` prints the same lines for what it pulled.
+Edits to linked files apply immediately; new or removed skills, and new top-level files in variant skills, take effect after the next install run.
 Use `--diff` to inspect the full incoming diff, then run `--apply` to fast-forward once you are satisfied.
 The updater skips dirty checkouts and branches without an upstream (including detached/pinned commits), continues through failures, and exits nonzero if any source could not be fetched, diverged, or failed to update.
 It never clones, commits, rebases, or resets repositories.
@@ -90,6 +94,7 @@ It preserves unrelated files and refuses to replace managed entries that someone
 When a profile already has a `.skillink.json`, `--dry-run` and normal installs annotate newly discovered wildcard skills (`(new via source/*)`).
 Use `--audit` to inspect a profile without modifying links: it flags wildcard inclusions (`source/*`), newly appeared wildcard skills, executable files, script files, hidden dotfiles, and internal symlinks inside selected skills (exiting `1` when findings are reported).
 For third-party or public repositories, prefer explicit `source/skill` entries over `source/*`.
+List sources you write yourself in the top-level `trusted` field to drop their findings from `--audit`; the summary line counts the skipped skills.
 
 `--safe` only adds missing entries; it leaves existing and obsolete entries alone.
 `--migrate` can adopt legacy links into manifest source roots and replace a whole-directory source symlink with individual skill links.
@@ -114,6 +119,7 @@ Use a normal installation afterward to reconcile any changes to the manifest.
 The default skill is `SKILL.md`.
 A selected `variants/detailed.md` replaces the instruction file while retaining shared scripts, references, and assets.
 Variants are complete skill files with the same frontmatter name as the canonical skill.
+A variant swaps only the instructions; when it needs its own scripts or file layout, make it a separate skill.
 
 A profile manages its target directory, not every location the agent scans.
 Configure additional discovery paths and duplicate plugin loading in the agent itself.

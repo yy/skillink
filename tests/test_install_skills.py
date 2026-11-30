@@ -39,9 +39,11 @@ class InstallationTests(unittest.TestCase):
         )
         return root
 
-    def write_manifest(self, include='["main/*"]', extra="", sources=""):
+    def write_manifest(self, include='["main/*"]', extra="", sources="", top=""):
         self.manifest.write_text(
-            'format_version = 1\n[sources]\nmain = "source"\n'
+            "format_version = 1\n"
+            + top
+            + '[sources]\nmain = "source"\n'
             + sources
             + '\n[profiles.test]\ntarget = "installed"\ninclude = '
             + include
@@ -368,6 +370,130 @@ class InstallationTests(unittest.TestCase):
         with contextlib.redirect_stdout(plan_out):
             installer.install(self.manifest, "test", dry_run=True)
         self.assertIn("(new via main/*)", plan_out.getvalue())
+
+    def test_manifest_and_state_versions_are_checked(self):
+        body = '[sources]\nmain = "source"\n[profiles.test]\ntarget = "installed"\n'
+        body += 'include = ["main/*"]\n'
+        for version in [
+            "",
+            "format_version = 2\n",
+            'format_version = "1"\n',
+            "format_version = true\n",
+            "format_version = 1.0\n",
+        ]:
+            with self.subTest(version=version):
+                self.manifest.write_text(version + body)
+                with self.assertRaises(installer.InstallError):
+                    self.run_install()
+                self.assertFalse(self.target.exists())
+        self.write_manifest()
+        self.run_install()
+        state = self.target / installer.STATE
+        valid = state.read_text()
+        data = json.loads(valid)
+        cases = {
+            "future version": {**data, "version": 2},
+            "string version": {**data, "version": "1"},
+            "relative manifest": {**data, "manifest": "skills.toml"},
+            "missing skills": {k: v for k, v in data.items() if k != "skills"},
+            "unknown field": {**data, "extra": True},
+            "relative link": {**data, "skills": {"alpha": "source/alpha"}},
+            "variant without SKILL.md": {**data, "skills": {"alpha": {"x": "/x"}}},
+        }
+        for label, broken in cases.items():
+            with self.subTest(state=label):
+                state.write_text(json.dumps(broken))
+                with self.assertRaises(installer.InstallError):
+                    self.run_install()
+                self.assertEqual((self.target / "alpha").resolve(), self.source / "alpha")
+        state.write_text("{not json")
+        with self.assertRaises(ValueError):
+            self.run_install()
+        state.unlink()
+        (self.root / "elsewhere.json").write_text(valid)
+        state.symlink_to(self.root / "elsewhere.json")
+        with self.assertRaisesRegex(installer.InstallError, "symlink"):
+            self.run_install()
+        self.assertEqual((self.root / "elsewhere.json").read_text(), valid)
+
+    def test_interrupted_state_write_keeps_old_record_and_resumes(self):
+        self.run_install()
+        state = self.target / installer.STATE
+        before = state.read_bytes()
+        self.skill("beta")
+        with patch.object(installer.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.run_install()
+        self.assertEqual(state.read_bytes(), before)
+        self.assertTrue((self.target / "beta").is_symlink())
+        self.assertEqual(
+            sorted(p.name for p in self.target.iterdir()),
+            [installer.STATE, "alpha", "beta"],
+        )
+        self.assertEqual(self.run_install(check=True), 1)
+        self.run_install()
+        self.assertIn("beta", json.loads(state.read_text())["skills"])
+        self.assertEqual(self.run_install(check=True), 0)
+
+    def test_interrupted_linking_resumes_without_state(self):
+        self.skill("beta")
+        real = Path.symlink_to
+        calls = []
+
+        def flaky(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("interrupted")
+            return real(path, *args, **kwargs)
+
+        with patch.object(Path, "symlink_to", flaky), self.assertRaises(OSError):
+            self.run_install()
+        self.assertTrue((self.target / "alpha").is_symlink())
+        self.assertFalse((self.target / "beta").exists())
+        self.assertFalse((self.target / installer.STATE).exists())
+        self.run_install()
+        self.assertEqual(self.run_install(check=True), 0)
+
+    def test_partial_variant_directory_is_preserved(self):
+        root = self.source / "alpha"
+        (root / "references").mkdir()
+        (root / "variants").mkdir()
+        (root / "variants/detailed.md").write_text(
+            (root / "SKILL.md").read_text() + "More.\n"
+        )
+        self.write_manifest(extra='[profiles.test.variants]\n"main/alpha" = "detailed"\n')
+        partial = self.target / "alpha"
+        partial.mkdir(parents=True)
+        (partial / "references").symlink_to(root / "references")
+        with self.assertRaisesRegex(installer.InstallError, "unmanaged"):
+            self.run_install()
+        self.assertEqual(sorted(p.name for p in partial.iterdir()), ["references"])
+        self.assertFalse((self.target / installer.STATE).exists())
+
+    def test_trusted_sources_are_skipped_by_audit(self):
+        self.skill("beta", "other")
+        (self.source / "alpha/run.sh").write_text("echo hi\n")
+        (self.root / "other/beta/run.sh").write_text("echo hi\n")
+        sources = 'extra = "other"\n'
+        self.write_manifest(
+            include='["main/*", "extra/*"]', sources=sources, top='trusted = ["main"]\n'
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = installer.audit(self.manifest, "test")
+        report = output.getvalue()
+        self.assertEqual(code, 1)
+        self.assertNotIn("main/", report)
+        self.assertIn("wildcard  extra/*", report)
+        self.assertIn("script    extra/beta/run.sh", report)
+        self.assertIn("audited 1 skills, 2 findings; skipped 1 from trusted", report)
+        self.run_install()
+        self.assertTrue((self.target / "alpha").is_symlink())
+        for top in ['trusted = ["missing"]\n', 'trusted = "main"\n']:
+            with self.subTest(top=top):
+                self.write_manifest(sources=sources, top=top)
+                with self.assertRaises(installer.InstallError):
+                    installer.audit(self.manifest, "test")
 
 
 if __name__ == "__main__":

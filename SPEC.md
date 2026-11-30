@@ -1,12 +1,17 @@
 # Manifest format, version 1
 
-A UTF-8 TOML document with three top-level fields:
+A UTF-8 TOML document with these top-level fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `format_version` | Integer | Must be `1`. This versions the format, not the skills. |
 | `sources` | Table of strings | Source names mapped to local skill directories. |
 | `profiles` | Table of tables | Named selections and installation destinations. |
+| `trusted` | List of strings | Optional. Source names that `--audit` skips. Defaults to `[]`. |
+
+Each `trusted` entry must name a defined source.
+Trust affects only auditing; installation applies the same validation and symlink checks to every source.
+Reserve it for sources you write yourself, and leave third-party checkouts untrusted.
 
 Source and profile names use lowercase letters, digits, and single hyphens between words.
 Paths are absolute, relative to the manifest, or start with `~/`.
@@ -53,3 +58,8 @@ A variant is a complete skill file with the canonical skill's `name`.
 Its description and instructions can differ.
 Resource links resolve from the installed skill root, such as `references/example.md`.
 The installer links the variant as `SKILL.md` and shares the source's other entries, excluding the `variants` directory.
+
+A variant swaps only the instruction file.
+Files in `variants/` other than the selected `<name>.md` are never installed, so a variant cannot carry its own scripts or references.
+Put a variant's extra resources at the skill root under a distinct name, such as `references/detailed-checklist.md`, where the canonical instructions can ignore them.
+When a variant needs different tools or a different file layout, make it a separate skill.

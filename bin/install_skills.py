@@ -123,7 +123,7 @@ def resolve_selection(
     data = tomllib.loads(manifest.read_text())
     keys(
         data,
-        {"format_version", "sources", "profiles"},
+        {"format_version", "sources", "profiles", "trusted"},
         {"format_version", "sources", "profiles"},
         "manifest",
     )
@@ -136,6 +136,8 @@ def resolve_selection(
     for name, value in data["sources"].items():
         require(bool(NAME.fullmatch(name)), f"invalid source name: {name}")
         sources[name] = path_value(value, manifest.parent).resolve()
+    for name in string_list(data.get("trusted", []), "trusted"):
+        require(name in sources, f"trusted source is not defined: {name}")
     require(isinstance(data["profiles"], dict), "profiles must be a table")
     for name, config in data["profiles"].items():
         require(bool(NAME.fullmatch(name)), f"invalid profile name: {name}")
@@ -327,12 +329,25 @@ def import_state(
     if dry_run or check:
         return int(check)
     if not current:
-        with tempfile.NamedTemporaryFile(mode="w", dir=destination, delete=False) as out:
-            json.dump(state, out, indent=2, sort_keys=True)
-            out.write("\n")
-        os.replace(out.name, destination / STATE)
+        write_state(destination, state)
     source.rename(archive)
     return 0
+
+
+def write_state(destination: Path, state: dict) -> None:
+    """Atomically replace the ownership record; a failed write keeps the old one."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=destination, prefix=f"{STATE}.", suffix=".tmp", delete=False
+        ) as out:
+            temporary = Path(out.name)
+            json.dump(state, out, indent=2, sort_keys=True)
+            out.write("\n")
+        os.replace(temporary, destination / STATE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def plan(
@@ -407,16 +422,25 @@ def audit(manifest: Path, profile: str, target: str | None = None) -> int:
     destination, desired, _, provenance = resolve_selection(manifest, profile, target)
     data = tomllib.loads(manifest.read_text())
     config = data["profiles"][profile]
-    wildcards = [item for item in config["include"] if item.endswith("/*")]
+    trusted = set(data.get("trusted", []))
+    wildcards = [
+        item
+        for item in config["include"]
+        if item.endswith("/*") and item.split("/")[0] not in trusted
+    ]
     state = {} if destination.is_symlink() else read_state(destination)
     owned = state.get("skills", {}) if state else {}
     findings: list[str] = []
+    skipped = 0
     for item in wildcards:
         findings.append(
             f"wildcard  {item} (upstream additions will be selected automatically)"
         )
     for name in sorted(desired):
         identifier, resolved, from_wildcard, variant_name = provenance[name]
+        if identifier.split("/")[0] in trusted:
+            skipped += 1
+            continue
         if state and from_wildcard and name not in owned:
             source = identifier.split("/")[0]
             findings.append(f"new       {identifier} (newly discovered via {source}/*)")
@@ -454,7 +478,11 @@ def audit(manifest: Path, profile: str, target: str | None = None) -> int:
                     findings.append(f"{kind:<9} {identifier}/{rel}")
     for line in findings:
         print(line)
-    print(f"{profile}: audited {len(desired)} skills, {len(findings)} findings")
+    note = f"; skipped {skipped} from trusted sources" if skipped else ""
+    print(
+        f"{profile}: audited {len(desired) - skipped} skills, "
+        f"{len(findings)} findings{note}"
+    )
     return int(bool(findings))
 
 
@@ -494,9 +522,7 @@ def install(
             if from_wildcard:
                 source = identifier.split("/")[0]
                 note = f" (new via {source}/*)"
-        print(
-            f"{action:7} {destination / name}" + (f" -> {new}" if new else "") + note
-        )
+        print(f"{action:7} {destination / name}" + (f" -> {new}" if new else "") + note)
     if not state_ok:
         print(f"record  {destination / STATE}")
     print(f"{profile}: {len(desired)} skills, {len(changes)} changes")
@@ -519,10 +545,7 @@ def install(
                 for child, source in sorted(new.items()):
                     (path / child).symlink_to(source)
     if not state_ok:
-        with tempfile.NamedTemporaryFile(mode="w", dir=destination, delete=False) as out:
-            json.dump(state, out, indent=2, sort_keys=True)
-            out.write("\n")
-        os.replace(out.name, destination / STATE)
+        write_state(destination, state)
     return 0
 
 
@@ -564,10 +587,7 @@ def install_safe(manifest: Path, profile: str, target: str | None = None) -> int
         owned[name] = spec
         print(f"link {path}")
     state = {"version": 1, "manifest": str(manifest), "profile": profile, "skills": owned}
-    with tempfile.NamedTemporaryFile(mode="w", dir=destination, delete=False) as out:
-        json.dump(state, out, indent=2, sort_keys=True)
-        out.write("\n")
-    os.replace(out.name, destination / STATE)
+    write_state(destination, state)
     return 0
 
 
@@ -595,7 +615,8 @@ def main() -> int:
     mode.add_argument(
         "--audit",
         action="store_true",
-        help="audit wildcards, new wildcard skills, scripts, hidden files, and symlinks",
+        help="audit untrusted sources for wildcards, new skills, scripts, hidden "
+        "files, and symlinks",
     )
     parser.add_argument(
         "--migrate",
